@@ -4,11 +4,12 @@
  * and a reset leaves the welcome card over the new session's first line.
  */
 import { beforeEach, describe, expect, it } from "bun:test";
-import type { AssistantMessage, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { type NativeNode, nativeShell } from "./helpers/native-shell";
+import { waitFor } from "./helpers/t-coding-agen-34";
 import { interactiveFixture } from "./helpers/ucodingagen25";
 
 const UP = "\x1b[A";
@@ -150,6 +151,50 @@ describe("native rewind page and session reset", () => {
 
 		ui.type(ESCAPE);
 		expect(ui.surface("screen")).toBeUndefined();
+	});
+
+	it("keeps all seven recordings when Esc Esc reopens the five- and six-clip prompts", async () => {
+		const { mode, session } = fixture;
+		const { composer } = mode;
+		await using ui = await nativeShell(mode.shell);
+		new InputController(mode).setupKeyHandlers();
+		composer.setDisableSubmit(false);
+		const clips: AudioContent[] = Array.from({ length: 7 }, (_, i) => ({
+			type: "audio",
+			data: Buffer.from(`clip ${i + 1}`).toString("base64"),
+			mimeType: "audio/wav",
+			sourcePath: `local://clip-${i + 1}.wav`,
+		}));
+		let sent: AudioContent[] = [];
+		let links: (string | undefined)[] = [];
+		let ids: number[] = [];
+		// Persist what Enter actually handed the submit handler, without dispatching a model request.
+		composer.onSubmit = (text, richText) => {
+			sent = composer.pendingAudios.splice(0);
+			links = composer.pendingAudioLinks.splice(0);
+			ids = richText.flatMap(part => (typeof part !== "string" && part.type === "audio" ? [part.n] : []));
+			session.sessionManager.appendMessage({
+				role: "user",
+				content: [{ type: "text", text }, ...sent],
+				richText,
+				timestamp: Date.now(),
+			});
+		};
+		for (const [i, clip] of clips.entries()) {
+			composer.attachAudio(clip, { link: clip.sourcePath, duration: i + 1 });
+			if (i < 4) continue;
+			composer.submit();
+			if (i === 6) break;
+			mode.shell.focus(composer.field);
+			ui.type(ESCAPE);
+			ui.type(ESCAPE);
+			expect(ui.surface("screen")?.role).toBe("omp.rewind");
+			ui.type("\r");
+			await waitFor(() => ui.surface("screen") === undefined);
+		}
+		expect(sent).toEqual(clips);
+		expect(ids).toEqual([1, 2, 3, 4, 5, 6, 7]);
+		expect(links).toEqual(clips.map(clip => clip.sourcePath));
 	});
 
 	it("moves the outline with the keys: the turns a rewind drops are marked", async () => {
