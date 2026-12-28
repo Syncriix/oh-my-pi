@@ -3,8 +3,10 @@
  * screen surface of the branch's own blocks with the bar docked under them,
  * and a reset leaves the welcome card over the new session's first line.
  */
-import { beforeEach, describe, expect, it } from "bun:test";
+import { beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AssistantMessage, AudioContent, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -16,6 +18,8 @@ const UP = "\x1b[A";
 const RIGHT = "\x1b[C";
 const LEFT = "\x1b[D";
 const ESCAPE = "\x1b[27u";
+const CTRL_U = "\x15";
+const CTRL_Y = "\x19";
 
 function user(text: string): UserMessage {
 	return { role: "user", content: text, timestamp: 1 };
@@ -119,6 +123,17 @@ describe("native rewind page and session reset", () => {
 		}
 	}
 
+	/** Esc Esc, `keys` to move the pick, then Enter: the picked prompt is back in the editor. */
+	async function reopenPrompt(ui: Ui, keys = "") {
+		fixture.mode.shell.focus(fixture.mode.composer.field);
+		ui.type(ESCAPE);
+		ui.type(ESCAPE);
+		expect(ui.surface("screen")?.role).toBe("omp.rewind");
+		ui.type(keys);
+		ui.type("\r");
+		await waitFor(() => ui.surface("screen") === undefined);
+	}
+
 	it("opens a screen surface of the branch's blocks with the latest turn picked and the bar docked", async () => {
 		await using ui = await rewind();
 
@@ -185,16 +200,54 @@ describe("native rewind page and session reset", () => {
 			if (i < 4) continue;
 			composer.submit();
 			if (i === 6) break;
-			mode.shell.focus(composer.field);
-			ui.type(ESCAPE);
-			ui.type(ESCAPE);
-			expect(ui.surface("screen")?.role).toBe("omp.rewind");
-			ui.type("\r");
-			await waitFor(() => ui.surface("screen") === undefined);
+			await reopenPrompt(ui);
 		}
 		expect(sent).toEqual(clips);
 		expect(ids).toEqual([1, 2, 3, 4, 5, 6, 7]);
 		expect(links).toEqual(clips.map(clip => clip.sourcePath));
+	});
+
+	it("resubmits one recording for the two chips that name it after Esc Esc", async () => {
+		const { mode, session } = fixture;
+		const { composer } = mode;
+		session.modelRegistry.authStorage.keys.setRuntime("anthropic", "test-key");
+		vi.spyOn(session.agent, "streamFn").mockImplementation(
+			createMockModel({ handler: { content: ["transcribed"] } }).stream,
+		);
+		await using ui = await nativeShell(mode.shell);
+		const controller = new InputController(mode);
+		controller.setupKeyHandlers();
+		controller.setupEditorSubmitHandler();
+		composer.setDisableSubmit(false);
+		mode.shell.focus(composer.field);
+		// The interactive run loop: Enter, then the session persists the prompt and its reply.
+		async function send() {
+			const input = mode.getUserInput();
+			ui.type("\r");
+			await submitInteractiveInput(mode, session, await input);
+		}
+		const clip: AudioContent = {
+			type: "audio",
+			data: Buffer.from("clip").toString("base64"),
+			mimeType: "audio/wav",
+			sourcePath: "local://clip.wav",
+		};
+		const chip = { type: "audio", n: 1, link: clip.sourcePath };
+		composer.attachAudio({ ...clip }, { link: clip.sourcePath, duration: 1 });
+		// Cut the chip and yank it back twice.
+		ui.type(CTRL_U);
+		ui.type(CTRL_Y);
+		ui.type(CTRL_Y);
+
+		await send();
+		await reopenPrompt(ui, UP);
+		await send();
+
+		// The branch keeps the two earlier prompts; the resubmitted one replaced the original.
+		const prompts = session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" && entry.message.role === "user" ? [entry.message] : []));
+		expect(prompts.slice(2)).toMatchObject([{ content: [{ type: "text" }, clip], richText: [chip, " ", chip, " "] }]);
 	});
 
 	it("moves the outline with the keys: the turns a rewind drops are marked", async () => {
